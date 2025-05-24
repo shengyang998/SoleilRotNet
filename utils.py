@@ -284,15 +284,14 @@ class RotNetDataGenerator(Iterator):
 
     def on_epoch_end(self):
         if self.shuffle:
-            np.random.shuffle(self.filenames)
+            if self.filenames is not None:
+                np.random.shuffle(self.filenames)
+            # 如果使用的是images，父类会处理shuffle
 
     def _get_batches_of_transformed_samples(self, index_array):
-        # create array to hold the images
         batch_x = np.zeros((len(index_array),) + self.input_shape, dtype='float32')
-        # create array to hold the labels
-        batch_y = np.zeros(len(index_array), dtype='float32')
-
-        # iterate through the current batch
+        batch_y = np.zeros((len(index_array), 2), dtype='float32')
+        
         for i, j in enumerate(index_array):
             if self.filenames is None:
                 image = self.images[j]
@@ -301,14 +300,22 @@ class RotNetDataGenerator(Iterator):
                 image = cv2.imread(self.filenames[j], is_color)
                 if is_color:
                     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
+            
             if self.rotate:
-                # get a random angle with 0.01 degree precision
-                rotation_angle = np.random.randint(36000) * 0.01
+                # 生成 [0, 360) 范围内的角度
+                rotation_angle = np.random.uniform(0, 360.0)
+                # 转换为弧度
+                angle_rad = rotation_angle * np.pi / 180.0
+                # 存储sin和cos值
+                sin_val = np.sin(angle_rad)
+                cos_val = np.cos(angle_rad)
+                # 归一化确保单位向量
+                norm = np.sqrt(sin_val**2 + cos_val**2)
+                batch_y[i] = [sin_val/norm, cos_val/norm]
             else:
-                rotation_angle = 0
-
-            # generate the rotated image
+                batch_y[i] = [0.0, 1.0]  # 0度的sin和cos值
+                rotation_angle = 0.0
+            
             rotated_image = generate_rotated_image(
                 image,
                 rotation_angle,
@@ -316,27 +323,15 @@ class RotNetDataGenerator(Iterator):
                 crop_center=self.crop_center,
                 crop_largest_rect=self.crop_largest_rect
             )
-
-            # add dimension to account for the channels if the image is greyscale
+            
             if rotated_image.ndim == 2:
                 rotated_image = np.expand_dims(rotated_image, axis=2)
-
-            # store the image and label in their corresponding batches
+            
             batch_x[i] = rotated_image
-            # convert angle to class index (multiply by 100 to get integer class)
-            batch_y[i] = int(rotation_angle * 100)
-
-        if self.one_hot:
-            # convert the numerical labels to binary labels
-            batch_y = to_categorical(batch_y, 36000)
-        else:
-            # Convert from [0, 36000] to [-1, 1]
-            batch_y = (batch_y / 18000.0) - 1.0
-
-        # preprocess input images
+        
         if self.preprocess_func:
             batch_x = self.preprocess_func(batch_x)
-
+        
         return batch_x, batch_y
 
     def next(self):
