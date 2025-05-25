@@ -45,7 +45,7 @@ def preprocess_image(image_path):
     cv2.imwrite(processed_path, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
     return processed_path
 
-def get_custom_filenames(data_path, valid_extensions=('.jpg', '.jpeg', '.png')):
+def get_custom_filenames(data_path, valid_extensions=('.jpg', '.jpeg', '.png', '.JPG', '.JPEG', '.PNG')):
     """获取指定目录下的所有图片文件并进行预处理"""
     all_files = []
     processed_files = []

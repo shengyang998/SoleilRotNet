@@ -96,3 +96,7 @@ logs/
 # generated models
 models/
 data/custom_images/
+
+# Virtual environments
+venv/
+.venv/
