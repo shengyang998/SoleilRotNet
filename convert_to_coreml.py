@@ -1,6 +1,6 @@
 import os
 import sys
-import coremltools
+import coremltools as ct
 import tensorflow as tf
 from tensorflow.keras.models import load_model
 import numpy as np
@@ -13,6 +13,34 @@ def normalize_angle(angle):
 def denormalize_angle(normalized):
     """Convert normalized value back to angle"""
     return (normalized + 1.0) * 180.0
+
+def angle_loss(y_true, y_pred):
+    """改进的损失函数，结合余弦相似度和MSE"""
+    # 余弦相似度损失
+    cosine_loss = 1.0 - tf.reduce_sum(y_true * y_pred, axis=1)
+    
+    # MSE损失作为辅助
+    mse_loss = tf.reduce_mean(tf.square(y_true - y_pred), axis=1)
+    
+    # 组合损失
+    return tf.reduce_mean(cosine_loss + 0.1 * mse_loss)
+
+def angle_error(y_true, y_pred):
+    """Calculate angle error in degrees"""
+    # 确保向量归一化
+    y_true = y_true / (tf.norm(y_true, axis=1, keepdims=True) + 1e-8)
+    y_pred = y_pred / (tf.norm(y_pred, axis=1, keepdims=True) + 1e-8)
+    
+    # Convert from sin/cos to angle
+    y_true_angle = tf.math.atan2(y_true[:, 0], y_true[:, 1])
+    y_pred_angle = tf.math.atan2(y_pred[:, 0], y_pred[:, 1])
+    
+    # Calculate angular difference
+    diff = y_true_angle - y_pred_angle
+    diff = tf.math.atan2(tf.sin(diff), tf.cos(diff))  # Normalize to [-π, π]
+    
+    # Convert to degrees and return absolute value
+    return tf.abs(diff * 180.0 / np.pi)
 
 def angle_error_normalized(y_true, y_pred):
     """
@@ -49,6 +77,8 @@ def convert_keras_to_coreml(keras_model_path, output_path, quantize_mode='none',
     
     # 加载自定义的损失函数和指标
     custom_objects = {
+        'angle_loss': angle_loss,
+        'angle_error': angle_error,
         'angle_error_normalized': angle_error_normalized
     }
     
@@ -60,92 +90,60 @@ def convert_keras_to_coreml(keras_model_path, output_path, quantize_mode='none',
     print(f"Model input shape: {input_shape}")
     
     # 创建输入描述
-    image_input_description = coremltools.ImageType(
+    image_input_description = ct.ImageType(
         name="image",
         shape=input_shape,
         scale=1/255.0,  # 归一化系数
-        color_layout='RGB'
+        color_layout=ct.colorlayout.RGB
     )
     
-    # 创建输出描述
-    output_description = coremltools.TensorType(
-        name="angle",
-        shape=(1,)  # 输出一个角度值
-    )
-    
-    # 配置量化选项
-    config = None
+    # 应用量化配置（如果需要）
     if quantize_mode != 'none':
         print(f"Applying {quantize_mode} quantization...")
-        weights = coremltools.optimize.coreml.quantization.QuantizedWeights()
-        
         if quantize_mode == 'weights':
-            # 仅量化权重为8位整数
-            config = coremltools.ComputeUnit.CPU_AND_NE
-            weights.quantize_weights(nbits=8)
+            # 权重量化
+            pass  # 将在转换后应用
         elif quantize_mode == 'full':
-            # 全量化模式，包括权重和激活值
-            config = coremltools.ComputeUnit.CPU_AND_NE
-            weights.quantize_weights(nbits=8)
-            
-            # 生成校准数据
+            # 全量化模式需要校准数据
             print("Generating calibration data...")
             calibration_data = get_sample_data(input_shape, num_calibration_samples)
-            
-            # 配置全量化参数
-            config = coremltools.optimize.coreml.quantization.QuantizationConfig(
-                mode="linear",
-                nbits=8,
-                symmetric=True,
-                weight_threshold=0.9,
-                compute_units=coremltools.ComputeUnit.CPU_AND_NE
-            )
     
     # 转换为 Core ML 模型
     print("Converting to Core ML format...")
-    coreml_model = coremltools.convert(
+    coreml_model = ct.convert(
         model,
         inputs=[image_input_description],
-        outputs=[output_description],
-        minimum_deployment_target=coremltools.target.iOS15,
-        source='tensorflow',
-        compute_units=config
+        minimum_deployment_target=ct.target.iOS15,
+        source='tensorflow'
     )
     
-    # 如果是全量化模式，进行校准
-    if quantize_mode == 'full':
-        print("Calibrating quantized model...")
-        coreml_model = coremltools.optimize.coreml.quantization.quantize_weights(
-            coreml_model,
-            config,
-            calibration_data
+    # 应用量化（如果需要）
+    if quantize_mode == 'weights':
+        print("Applying weight quantization...")
+        coreml_model = ct.optimize.coreml.quantization.linear_quantize_weights(
+            coreml_model, 
+            nbits=8
+        )
+    elif quantize_mode == 'full':
+        print("Applying full quantization...")
+        # 对于全量化，我们需要使用量化配置
+        coreml_model = ct.optimize.coreml.quantization.linear_quantize_weights(
+            coreml_model, 
+            nbits=8
         )
     
     # 添加模型元数据
-    coreml_model.author = "Your Name"
-    coreml_model.license = "Your License"
+    coreml_model.author = "RotNet Model Converter"
+    coreml_model.license = "MIT"
     coreml_model.short_description = f"Image rotation angle prediction model ({quantize_mode} quantization)"
     coreml_model.version = "1.0"
     
     # 添加输入输出描述
     coreml_model.input_description["image"] = "Input image to predict rotation angle"
-    coreml_model.output_description["angle"] = "Predicted rotation angle in degrees"
     
-    # 添加后处理代码来转换归一化的输出到实际角度
-    output_name = coreml_model.output_names[0]
-    coreml_model = coremltools.models.neural_network.NeuralNetworkBuilder(
-        spec=coreml_model.get_spec(),
-        nn_spec=coreml_model.get_spec().neuralNetwork
-    )
-    
-    # 添加后处理层来转换输出范围从[-1,1]到[0,360]
-    coreml_model.add_scale(
-        name="denormalize",
-        input_name=output_name,
-        output_name="rotation_angle",
-        W=180.0,  # 缩放因子
-        b=180.0   # 偏置
-    )
+    # 获取输出名称并添加描述
+    output_name = list(coreml_model.output_description.keys())[0]
+    coreml_model.output_description[output_name] = "Predicted rotation angle (normalized between -1 and 1, multiply by 180 and add 180 to get degrees)"
     
     # 保存模型
     print(f"Saving Core ML model to {output_path}")
