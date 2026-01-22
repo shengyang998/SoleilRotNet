@@ -6,7 +6,8 @@ from glob import glob
 import cv2
 import numpy as np
 import tensorflow as tf
-from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping, TensorBoard, ReduceLROnPlateau
+# FIX: Removed ReduceLROnPlateau import (conflicts with CosineDecayRestarts schedule)
+from tensorflow.keras.callbacks import ModelCheckpoint, EarlyStopping, TensorBoard
 from tensorflow.keras.applications.resnet50 import ResNet50, preprocess_input
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import Dense, Lambda
@@ -169,10 +170,16 @@ def angle_error(y_true, y_pred):
     return tf.reduce_mean(diff)
 
 # 修改调试回调
+# FIX: Accept validation_generator as constructor parameter instead of using global
 class DebugCallback(tf.keras.callbacks.Callback):
+    def __init__(self, validation_generator):
+        super().__init__()
+        self.validation_generator = validation_generator
+    
     def on_epoch_end(self, epoch, logs=None):
         # 获取一个批次的验证数据
-        x_val, y_true = next(iter(validation_generator))
+        # FIX: Use instance variable instead of global
+        x_val, y_true = next(iter(self.validation_generator))
         y_pred = self.model.predict(x_val, verbose=0)
         
         # 转换为角度
@@ -187,7 +194,9 @@ class DebugCallback(tf.keras.callbacks.Callback):
             
         # 计算平均误差
         diff = tf.abs(y_true_angle - y_pred_angle)
-        mean_error = float(tf.reduce_mean(tf.minimum(360.0 - diff, diff)).numpy())
+        # FIX: Consistent angle wrap handling using tf.where (same as angle_error function)
+        diff = tf.where(diff > 180.0, 360.0 - diff, diff)
+        mean_error = float(tf.reduce_mean(diff).numpy())
         print(f"Mean angle error: {mean_error:.2f}°")
         print(f"Current loss: {logs.get('loss', 'N/A')}")
 
@@ -227,11 +236,15 @@ if __name__ == "__main__":
     # 创建模型
     model = create_model(input_shape)
 
+    # FIX: Calculate steps_per_epoch safely with max(1, ...) to avoid zero steps
+    steps_per_epoch = max(1, len(train_filenames) // batch_size)
+    validation_steps = max(1, len(test_filenames) // batch_size)
+    
     # 配置学习率调度器
     initial_learning_rate = 1e-4
     lr_schedule = tf.keras.optimizers.schedules.CosineDecayRestarts(
         initial_learning_rate,
-        first_decay_steps=len(train_filenames) // batch_size * 10,  # 10 epochs
+        first_decay_steps=steps_per_epoch * 10,  # 10 epochs
         t_mul=2.0,
         m_mul=0.9,
         alpha=1e-6
@@ -259,6 +272,11 @@ if __name__ == "__main__":
     log_dir = os.path.join('logs', 'rotnet_custom', current_time)
     if not os.path.exists(log_dir):
         os.makedirs(log_dir)
+    
+    # FIX: Create models directory if it doesn't exist (prevents FileNotFoundError)
+    models_dir = 'models'
+    if not os.path.exists(models_dir):
+        os.makedirs(models_dir)
 
     callbacks = [
         ModelCheckpoint(
@@ -268,14 +286,8 @@ if __name__ == "__main__":
             mode='min',
             verbose=1
         ),
-        ReduceLROnPlateau(
-            monitor='val_loss',  # 改为监控val_loss
-            factor=0.5,
-            patience=5,
-            min_lr=1e-7,
-            mode='min',
-            verbose=1
-        ),
+        # FIX: Removed ReduceLROnPlateau as it conflicts with CosineDecayRestarts schedule.
+        # The schedule already handles LR decay; using both causes unpredictable behavior.
         EarlyStopping(
             monitor='val_loss',  # 改为监控val_loss
             patience=20,
@@ -288,16 +300,18 @@ if __name__ == "__main__":
             update_freq='batch',
             profile_batch=0  # 禁用性能分析以节省资源
         ),
-        DebugCallback()
+        # FIX: Pass validation_generator to DebugCallback constructor
+        DebugCallback(validation_generator)
     ]
 
     # 开始训练
+    # FIX: Use pre-calculated steps_per_epoch and validation_steps variables
     history = model.fit(
         train_generator,
-        steps_per_epoch=len(train_filenames) // batch_size,
+        steps_per_epoch=steps_per_epoch,
         epochs=nb_epoch,
         validation_data=validation_generator,
-        validation_steps=len(test_filenames) // batch_size,
+        validation_steps=validation_steps,
         callbacks=callbacks
     )
 
@@ -326,7 +340,16 @@ if __name__ == "__main__":
 
     # 绘制学习率曲线
     plt.subplot(1, 3, 3)
-    plt.plot(history.history['lr'], label='Learning Rate')
+    # FIX: Check if 'lr' key exists in history (may not exist with LR schedules)
+    if 'lr' in history.history:
+        plt.plot(history.history['lr'], label='Learning Rate')
+    elif 'learning_rate' in history.history:
+        plt.plot(history.history['learning_rate'], label='Learning Rate')
+    else:
+        # Reconstruct LR from schedule for visualization
+        lr_values = [float(lr_schedule(step * steps_per_epoch)) 
+                     for step in range(len(history.history['loss']))]
+        plt.plot(lr_values, label='Learning Rate (from schedule)')
     plt.title('Learning Rate')
     plt.xlabel('Epoch')
     plt.ylabel('Learning Rate')
