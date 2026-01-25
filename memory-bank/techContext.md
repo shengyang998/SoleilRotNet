@@ -52,3 +52,10 @@ uv pip install -r requirements.txt coremltools
 # Convert model
 python convert_to_coreml.py
 ```
+
+## Git LFS
+Repository uses Git LFS for large model files (*.keras). Install with:
+```bash
+brew install git-lfs
+git lfs install
+```
