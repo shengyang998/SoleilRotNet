@@ -100,3 +100,5 @@ data/custom_images/
 # Virtual environments
 venv/
 .venv/
+# CoreML models (generated)
+*.mlpackage/

@@ -1,0 +1,49 @@
+---
+description: CoreML conversion patterns for TensorFlow/Keras models
+globs: convert_to_coreml.py
+alwaysApply: false
+---
+
+# CoreML Conversion Patterns
+
+## Critical Issues to Watch
+
+### Mixed Precision (fp16/fp32)
+Models trained with mixed precision CANNOT be directly converted. The graph contains fp16 operations that cause dtype mismatches.
+
+```python
+# ALWAYS set float32 policy before loading
+tf.keras.mixed_precision.set_global_policy('float32')
+```
+
+### LeakyReLU Incompatibility
+LeakyReLU in TensorFlow 2.16 has a known bug with coremltools 9.0:
+```
+ValueError: alpha has dtype fp32 whereas x has dtype fp16
+```
+
+**Solution**: Replace LeakyReLU with ReLU when rebuilding.
+
+## Conversion Pattern
+
+1. **Rebuild model** with exact same layer names (for weight transfer)
+2. **Replace** LeakyReLU → ReLU
+3. **Remove** Dropout (not needed for inference)
+4. **Transfer weights** by matching layer names
+5. **Export with single signature** (coremltools requirement)
+
+```python
+@tf.function(input_signature=[
+    tf.TensorSpec(shape=[1, 224, 224, 3], dtype=tf.float32, name='input_image')
+])
+def serve_fn(input_image):
+    return model(input_image, training=False)
+
+tf.saved_model.save(model, dir, signatures={'serving_default': serve_fn})
+```
+
+## Output Handling
+
+This model uses **tanh** activation (not sigmoid):
+- Output range: -1 to 1
+- Convert to degrees: `(tanh + 1) * 180` → 0-360°
