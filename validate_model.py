@@ -1,173 +1,180 @@
 #!/usr/bin/env python3
 """
-模型验证脚本 - 使用随机10张图像测试RotNet模型性能
+RotNet Model Validation Script
+
+This script validates a trained RotNet model by:
+1. Loading test images and applying known rotations
+2. Predicting rotation angles
+3. Calculating accuracy metrics
+4. Generating visualization
+
+Usage:
+    python validate_model.py [--model PATH] [--images DIR] [--num-samples N]
 """
 
 import os
 import sys
 import random
+import argparse
 import numpy as np
 import cv2
-import tensorflow as tf
-from tensorflow.keras.models import load_model
-from tensorflow.keras.applications.resnet50 import preprocess_input
-from tensorflow.keras.layers import Lambda
+import time
 import matplotlib.pyplot as plt
 from glob import glob
-import time
 
-# 启用不安全的反序列化
-tf.keras.config.enable_unsafe_deserialization()
+import tensorflow as tf
+from tensorflow.keras.models import load_model
+from tensorflow.keras.layers import Layer
 
-# 添加项目根目录到Python路径
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from utils import RotNetDataGenerator
 
-def angle_loss(y_true, y_pred):
-    """自定义损失函数 - 需要在加载模型时定义"""
-    cosine_loss = 1.0 - tf.reduce_sum(y_true * y_pred, axis=1)
-    mse_loss = tf.reduce_mean(tf.square(y_true - y_pred), axis=1)
-    return tf.reduce_mean(cosine_loss + 0.1 * mse_loss)
+class L2Normalize(Layer):
+    """Custom L2 normalization layer."""
+    
+    def __init__(self, **kwargs):
+        super(L2Normalize, self).__init__(**kwargs)
+    
+    def call(self, inputs):
+        return tf.math.l2_normalize(inputs, axis=-1)
+    
+    def get_config(self):
+        return super(L2Normalize, self).get_config()
 
-def angle_error(y_true, y_pred):
-    """计算角度误差（度）"""
-    y_true = y_true / (tf.norm(y_true, axis=1, keepdims=True) + 1e-8)
-    y_pred = y_pred / (tf.norm(y_pred, axis=1, keepdims=True) + 1e-8)
-    
-    y_true_angle = tf.math.atan2(y_true[:, 0], y_true[:, 1])
-    y_pred_angle = tf.math.atan2(y_pred[:, 0], y_pred[:, 1])
-    
-    y_true_deg = y_true_angle * 180.0 / np.pi
-    y_pred_deg = y_pred_angle * 180.0 / np.pi
-    
-    diff = tf.abs(y_true_deg - y_pred_deg)
-    diff = tf.where(diff > 180.0, 360.0 - diff, diff)
-    return tf.reduce_mean(diff)
 
-def normalize_lambda(x):
-    """Lambda层的归一化函数"""
-    return x / (tf.norm(x, axis=1, keepdims=True) + 1e-8)
+def sincos_to_degrees(sin_val, cos_val):
+    """Convert sin/cos to degrees [0, 360)."""
+    angle = np.degrees(np.arctan2(sin_val, cos_val))
+    if angle < 0:
+        angle += 360
+    return angle
 
-def preprocess_image_for_prediction(image_path, target_size=(224, 224)):
-    """预处理单张图像用于预测"""
-    # 读取图像
-    image = cv2.imread(image_path)
-    if image is None:
-        raise ValueError(f"无法读取图像: {image_path}")
-    
-    # 转换为RGB
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    
-    # 调整大小
-    image = cv2.resize(image, target_size)
-    
-    # 转换为float32并归一化
-    image = image.astype(np.float32)
-    
-    # 应用ResNet50预处理
-    image = preprocess_input(image)
-    
-    # 添加batch维度
-    image = np.expand_dims(image, axis=0)
-    
-    return image
 
-def predict_rotation_angle(model, image_path):
-    """预测单张图像的旋转角度"""
-    # 预处理图像
-    processed_image = preprocess_image_for_prediction(image_path)
+def load_rotnet_model(model_path):
+    """Load RotNet model with custom objects."""
+    custom_objects = {
+        'L2Normalize': L2Normalize,
+        'cosine_similarity_loss': lambda y_true, y_pred: tf.reduce_mean(
+            1.0 - tf.reduce_sum(
+                tf.math.l2_normalize(y_true, axis=-1) * 
+                tf.math.l2_normalize(y_pred, axis=-1), 
+                axis=-1
+            )
+        ),
+        'angle_error_metric': lambda y_true, y_pred: tf.constant(0.0)  # Placeholder
+    }
     
-    # 预测
-    prediction = model.predict(processed_image, verbose=0)
-    
-    # 转换sin/cos为角度
-    sin_val, cos_val = prediction[0]
-    angle_rad = np.arctan2(sin_val, cos_val)
-    angle_deg = np.degrees(angle_rad)
-    
-    # 确保角度在0-360范围内
-    if angle_deg < 0:
-        angle_deg += 360
-    
-    return angle_deg, sin_val, cos_val
+    try:
+        model = load_model(model_path, custom_objects=custom_objects, compile=False)
+        print(f"Model loaded: {model_path}")
+        print(f"  Input shape: {model.input_shape}")
+        print(f"  Output shape: {model.output_shape}")
+        return model
+    except Exception as e:
+        print(f"Error loading model: {e}")
+        raise
 
-def create_rotated_test_images(image_paths, num_rotations=4):
-    """为测试图像创建已知角度的旋转版本"""
+
+def get_preprocess_func(backbone='efficientnet'):
+    """Get preprocessing function for the backbone."""
+    if backbone == 'efficientnet':
+        from tensorflow.keras.applications.efficientnet import preprocess_input
+    elif backbone == 'mobilenet':
+        from tensorflow.keras.applications.mobilenet_v3 import preprocess_input
+    else:
+        from tensorflow.keras.applications.resnet50 import preprocess_input
+    return preprocess_input
+
+
+def create_test_data(image_paths, test_angles=None, target_size=(224, 224)):
+    """
+    Create test data with known rotation angles.
+    
+    Args:
+        image_paths: List of image file paths
+        test_angles: List of angles to test (default: [0, 45, 90, 135, 180, 225, 270, 315])
+        target_size: Target image size
+    
+    Returns:
+        List of test samples with image, true angle, and metadata
+    """
+    if test_angles is None:
+        test_angles = [0, 45, 90, 135, 180, 225, 270, 315]
+    
     test_data = []
     
     for image_path in image_paths:
-        # 读取原始图像
-        original_image = cv2.imread(image_path)
-        if original_image is None:
+        # Read original image
+        original = cv2.imread(image_path)
+        if original is None:
+            print(f"Warning: Could not read {image_path}")
             continue
-            
-        original_image = cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB)
         
-        # 创建不同角度的旋转
-        angles = [0, 90, 180, 270]
+        original = cv2.cvtColor(original, cv2.COLOR_BGR2RGB)
         
-        for angle in angles:
-            # 旋转图像
+        for angle in test_angles:
+            # Rotate image
             if angle == 0:
-                rotated_image = original_image.copy()
+                rotated = original.copy()
             else:
-                center = (original_image.shape[1] // 2, original_image.shape[0] // 2)
-                rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
-                rotated_image = cv2.warpAffine(original_image, rotation_matrix, 
-                                             (original_image.shape[1], original_image.shape[0]))
+                center = (original.shape[1] // 2, original.shape[0] // 2)
+                M = cv2.getRotationMatrix2D(center, angle, 1.0)
+                rotated = cv2.warpAffine(
+                    original, M, 
+                    (original.shape[1], original.shape[0]),
+                    borderMode=cv2.BORDER_REPLICATE
+                )
             
-            # 调整大小并预处理
-            rotated_image = cv2.resize(rotated_image, (224, 224))
-            rotated_image = rotated_image.astype(np.float32)
-            rotated_image = preprocess_input(rotated_image)
+            # Resize
+            rotated = cv2.resize(rotated, target_size)
             
-            # 转换角度为sin/cos表示
+            # Calculate sin/cos for ground truth
             angle_rad = np.radians(angle)
             sin_val = np.sin(angle_rad)
             cos_val = np.cos(angle_rad)
             
             test_data.append({
-                'image': rotated_image,
+                'image': rotated.astype(np.float32),
                 'true_angle': angle,
-                'true_sin_cos': np.array([sin_val, cos_val]),
+                'true_sincos': np.array([sin_val, cos_val]),
                 'original_path': image_path
             })
     
     return test_data
 
-def evaluate_model_performance(model, test_data):
-    """评估模型性能"""
-    print("=" * 60)
-    print("模型性能评估")
+
+def evaluate_model(model, test_data, preprocess_func):
+    """
+    Evaluate model on test data.
+    
+    Returns:
+        Dictionary with evaluation results
+    """
+    print("\n" + "=" * 60)
+    print("Evaluating Model")
     print("=" * 60)
     
-    # 准备批量数据
-    images = np.array([data['image'] for data in test_data])
-    true_angles = np.array([data['true_angle'] for data in test_data])
-    true_sin_cos = np.array([data['true_sin_cos'] for data in test_data])
+    # Prepare batch
+    images = np.array([d['image'] for d in test_data])
+    true_angles = np.array([d['true_angle'] for d in test_data])
     
-    # 批量预测
+    # Preprocess
+    images_processed = preprocess_func(images.copy())
+    
+    # Predict
     start_time = time.time()
-    predictions = model.predict(images, verbose=0)
-    prediction_time = time.time() - start_time
+    predictions = model.predict(images_processed, verbose=0)
+    inference_time = time.time() - start_time
     
-    # 计算预测角度
+    # Calculate predicted angles
     predicted_angles = []
     angle_errors = []
     
     for i, pred in enumerate(predictions):
-        sin_val, cos_val = pred
-        angle_rad = np.arctan2(sin_val, cos_val)
-        angle_deg = np.degrees(angle_rad)
+        pred_angle = sincos_to_degrees(pred[0], pred[1])
+        predicted_angles.append(pred_angle)
         
-        if angle_deg < 0:
-            angle_deg += 360
-            
-        predicted_angles.append(angle_deg)
-        
-        # 计算角度误差
+        # Calculate angular error
         true_angle = true_angles[i]
-        error = abs(angle_deg - true_angle)
+        error = abs(pred_angle - true_angle)
         if error > 180:
             error = 360 - error
         angle_errors.append(error)
@@ -175,228 +182,242 @@ def evaluate_model_performance(model, test_data):
     predicted_angles = np.array(predicted_angles)
     angle_errors = np.array(angle_errors)
     
-    # 计算统计指标
-    mean_error = np.mean(angle_errors)
-    std_error = np.std(angle_errors)
-    max_error = np.max(angle_errors)
-    min_error = np.min(angle_errors)
-    median_error = np.median(angle_errors)
-    
-    # 计算准确率（在不同容差范围内）
-    tolerance_ranges = [5, 10, 15, 30, 45]
-    accuracies = {}
-    
-    for tolerance in tolerance_ranges:
-        accurate_predictions = np.sum(angle_errors <= tolerance)
-        accuracy = accurate_predictions / len(angle_errors) * 100
-        accuracies[tolerance] = accuracy
-    
-    # 打印结果
-    print(f"测试样本数量: {len(test_data)}")
-    print(f"预测时间: {prediction_time:.4f}秒")
-    print(f"平均预测时间: {prediction_time/len(test_data)*1000:.2f}毫秒/图像")
-    print()
-    
-    print("角度误差统计:")
-    print(f"  平均误差: {mean_error:.2f}°")
-    print(f"  标准差: {std_error:.2f}°")
-    print(f"  中位数误差: {median_error:.2f}°")
-    print(f"  最大误差: {max_error:.2f}°")
-    print(f"  最小误差: {min_error:.2f}°")
-    print()
-    
-    print("不同容差下的准确率:")
-    for tolerance in tolerance_ranges:
-        print(f"  ±{tolerance}°内: {accuracies[tolerance]:.1f}%")
-    print()
-    
-    # 详细预测结果
-    print("详细预测结果:")
-    print("-" * 80)
-    print(f"{'序号':<4} {'原始文件':<20} {'真实角度':<8} {'预测角度':<8} {'误差':<8}")
-    print("-" * 80)
-    
-    for i in range(len(test_data)):
-        filename = os.path.basename(test_data[i]['original_path'])
-        true_angle = true_angles[i]
-        pred_angle = predicted_angles[i]
-        error = angle_errors[i]
-        
-        print(f"{i+1:<4} {filename:<20} {true_angle:<8.1f} {pred_angle:<8.1f} {error:<8.2f}")
-    
-    return {
-        'mean_error': mean_error,
-        'std_error': std_error,
-        'median_error': median_error,
-        'max_error': max_error,
-        'min_error': min_error,
-        'accuracies': accuracies,
-        'prediction_time': prediction_time,
+    # Statistics
+    results = {
+        'mean_error': np.mean(angle_errors),
+        'std_error': np.std(angle_errors),
+        'median_error': np.median(angle_errors),
+        'max_error': np.max(angle_errors),
+        'min_error': np.min(angle_errors),
+        'inference_time': inference_time,
+        'samples': len(test_data),
         'angle_errors': angle_errors,
         'predicted_angles': predicted_angles,
         'true_angles': true_angles
     }
+    
+    # Accuracy at different tolerances
+    tolerances = [5, 10, 15, 30, 45]
+    results['accuracies'] = {}
+    for tol in tolerances:
+        acc = np.mean(angle_errors <= tol) * 100
+        results['accuracies'][tol] = acc
+    
+    # Print results
+    print(f"\nSamples: {results['samples']}")
+    print(f"Inference time: {results['inference_time']:.3f}s ({results['inference_time']/results['samples']*1000:.1f}ms/image)")
+    print(f"\nAngle Error Statistics:")
+    print(f"  Mean:   {results['mean_error']:.2f}°")
+    print(f"  Std:    {results['std_error']:.2f}°")
+    print(f"  Median: {results['median_error']:.2f}°")
+    print(f"  Min:    {results['min_error']:.2f}°")
+    print(f"  Max:    {results['max_error']:.2f}°")
+    print(f"\nAccuracy:")
+    for tol, acc in results['accuracies'].items():
+        print(f"  ±{tol}°: {acc:.1f}%")
+    
+    return results
 
-def create_visualization(results, output_path='model_validation_results.png'):
-    """创建可视化图表"""
-    fig, axes = plt.subplots(2, 2, figsize=(15, 12))
+
+def print_detailed_results(test_data, results):
+    """Print per-sample results."""
+    print("\n" + "-" * 80)
+    print(f"{'#':<4} {'File':<25} {'True':<8} {'Pred':<8} {'Error':<8}")
+    print("-" * 80)
     
-    # 1. 角度误差分布直方图
-    axes[0, 0].hist(results['angle_errors'], bins=20, alpha=0.7, color='skyblue', edgecolor='black')
-    axes[0, 0].set_xlabel('角度误差 (度)')
-    axes[0, 0].set_ylabel('频次')
-    axes[0, 0].set_title('角度误差分布')
-    axes[0, 0].axvline(results['mean_error'], color='red', linestyle='--', 
-                       label=f'平均误差: {results["mean_error"]:.2f}°')
+    for i in range(len(test_data)):
+        filename = os.path.basename(test_data[i]['original_path'])[:24]
+        true_angle = results['true_angles'][i]
+        pred_angle = results['predicted_angles'][i]
+        error = results['angle_errors'][i]
+        
+        # Highlight large errors
+        marker = " " if error <= 15 else "*"
+        print(f"{i+1:<4} {filename:<25} {true_angle:<8.1f} {pred_angle:<8.1f} {error:<7.2f}{marker}")
+
+
+def create_visualization(results, output_path='validation_results.png'):
+    """Create visualization of results."""
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    
+    # 1. Error histogram
+    axes[0, 0].hist(results['angle_errors'], bins=20, alpha=0.7, 
+                    color='steelblue', edgecolor='black')
+    axes[0, 0].axvline(results['mean_error'], color='red', linestyle='--',
+                       label=f'Mean: {results["mean_error"]:.1f}°')
+    axes[0, 0].axvline(results['median_error'], color='orange', linestyle=':',
+                       label=f'Median: {results["median_error"]:.1f}°')
+    axes[0, 0].set_xlabel('Angle Error (degrees)')
+    axes[0, 0].set_ylabel('Count')
+    axes[0, 0].set_title('Error Distribution')
     axes[0, 0].legend()
+    axes[0, 0].grid(True, alpha=0.3)
     
-    # 2. 真实角度 vs 预测角度散点图
-    axes[0, 1].scatter(results['true_angles'], results['predicted_angles'], 
-                       alpha=0.7, color='green')
-    axes[0, 1].plot([0, 360], [0, 360], 'r--', label='完美预测线')
-    axes[0, 1].set_xlabel('真实角度 (度)')
-    axes[0, 1].set_ylabel('预测角度 (度)')
-    axes[0, 1].set_title('真实角度 vs 预测角度')
+    # 2. True vs Predicted scatter
+    axes[0, 1].scatter(results['true_angles'], results['predicted_angles'],
+                       alpha=0.6, c='green', s=30)
+    axes[0, 1].plot([0, 360], [0, 360], 'r--', label='Perfect', linewidth=2)
+    axes[0, 1].set_xlabel('True Angle (degrees)')
+    axes[0, 1].set_ylabel('Predicted Angle (degrees)')
+    axes[0, 1].set_title('True vs Predicted')
+    axes[0, 1].set_xlim(-10, 370)
+    axes[0, 1].set_ylim(-10, 370)
     axes[0, 1].legend()
-    axes[0, 1].set_xlim(0, 360)
-    axes[0, 1].set_ylim(0, 360)
+    axes[0, 1].grid(True, alpha=0.3)
     
-    # 3. 不同容差下的准确率柱状图
+    # 3. Accuracy bar chart
     tolerances = list(results['accuracies'].keys())
     accuracies = list(results['accuracies'].values())
+    bars = axes[1, 0].bar([f'±{t}°' for t in tolerances], accuracies,
+                          color='coral', alpha=0.8)
+    axes[1, 0].set_ylabel('Accuracy (%)')
+    axes[1, 0].set_title('Accuracy at Different Tolerances')
+    axes[1, 0].set_ylim(0, 105)
+    axes[1, 0].grid(True, alpha=0.3, axis='y')
     
-    bars = axes[1, 0].bar([f'±{t}°' for t in tolerances], accuracies, 
-                          color='orange', alpha=0.7)
-    axes[1, 0].set_ylabel('准确率 (%)')
-    axes[1, 0].set_title('不同容差下的准确率')
-    axes[1, 0].set_ylim(0, 100)
-    
-    # 在柱状图上添加数值标签
     for bar, acc in zip(bars, accuracies):
         height = bar.get_height()
         axes[1, 0].text(bar.get_x() + bar.get_width()/2., height + 1,
-                        f'{acc:.1f}%', ha='center', va='bottom')
+                        f'{acc:.1f}%', ha='center', va='bottom', fontsize=10)
     
-    # 4. 性能统计摘要
+    # 4. Summary text
     axes[1, 1].axis('off')
-    stats_text = f"""
-模型性能摘要
+    summary = f"""
+Model Validation Summary
+{'='*40}
 
-测试样本数: {len(results['angle_errors'])}
-预测时间: {results['prediction_time']:.4f}秒
-平均预测时间: {results['prediction_time']/len(results['angle_errors'])*1000:.2f}ms/图像
+Test Samples: {results['samples']}
+Inference Time: {results['inference_time']:.3f}s total
+               {results['inference_time']/results['samples']*1000:.1f}ms per image
 
-角度误差统计:
-• 平均误差: {results['mean_error']:.2f}°
-• 标准差: {results['std_error']:.2f}°
-• 中位数误差: {results['median_error']:.2f}°
-• 最大误差: {results['max_error']:.2f}°
-• 最小误差: {results['min_error']:.2f}°
+Angle Error:
+  Mean:   {results['mean_error']:.2f}°
+  Std:    {results['std_error']:.2f}°
+  Median: {results['median_error']:.2f}°
+  Max:    {results['max_error']:.2f}°
 
-准确率 (±5°): {results['accuracies'][5]:.1f}%
-准确率 (±10°): {results['accuracies'][10]:.1f}%
-准确率 (±15°): {results['accuracies'][15]:.1f}%
-    """
-    
-    axes[1, 1].text(0.1, 0.9, stats_text, transform=axes[1, 1].transAxes,
-                     fontsize=11, verticalalignment='top', fontfamily='monospace')
+Accuracy:
+  ±5°:  {results['accuracies'][5]:.1f}%
+  ±10°: {results['accuracies'][10]:.1f}%
+  ±15°: {results['accuracies'][15]:.1f}%
+  ±30°: {results['accuracies'][30]:.1f}%
+  ±45°: {results['accuracies'][45]:.1f}%
+"""
+    axes[1, 1].text(0.1, 0.9, summary, transform=axes[1, 1].transAxes,
+                    fontsize=11, verticalalignment='top', fontfamily='monospace',
+                    bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
     
     plt.tight_layout()
-    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+    plt.savefig(output_path, dpi=150, bbox_inches='tight')
     plt.close()
     
-    print(f"可视化结果已保存到: {output_path}")
+    print(f"\nVisualization saved: {output_path}")
+
+
+def save_results(results, output_path='validation_summary.txt'):
+    """Save results to text file."""
+    with open(output_path, 'w') as f:
+        f.write("RotNet Model Validation Results\n")
+        f.write("=" * 60 + "\n\n")
+        f.write(f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"Test Samples: {results['samples']}\n")
+        f.write(f"Inference Time: {results['inference_time']:.4f}s\n")
+        f.write(f"Average Time per Image: {results['inference_time']/results['samples']*1000:.2f}ms\n\n")
+        
+        f.write("Angle Error Statistics:\n")
+        f.write(f"  Mean Error:   {results['mean_error']:.2f}°\n")
+        f.write(f"  Std Dev:      {results['std_error']:.2f}°\n")
+        f.write(f"  Median Error: {results['median_error']:.2f}°\n")
+        f.write(f"  Min Error:    {results['min_error']:.2f}°\n")
+        f.write(f"  Max Error:    {results['max_error']:.2f}°\n\n")
+        
+        f.write("Accuracy at Different Tolerances:\n")
+        for tol, acc in results['accuracies'].items():
+            f.write(f"  ±{tol}°: {acc:.1f}%\n")
+    
+    print(f"Results saved: {output_path}")
+
 
 def main():
-    """主函数"""
-    print("RotNet模型验证脚本")
+    parser = argparse.ArgumentParser(description='Validate RotNet model')
+    parser.add_argument('--model', default='models/rotnet_custom.keras',
+                        help='Path to model file')
+    parser.add_argument('--images', default='data/custom_images',
+                        help='Path to test images directory')
+    parser.add_argument('--num-samples', type=int, default=10,
+                        help='Number of images to sample')
+    parser.add_argument('--backbone', default='efficientnet',
+                        choices=['efficientnet', 'mobilenet', 'resnet50'],
+                        help='Backbone architecture')
+    parser.add_argument('--angles', nargs='+', type=int,
+                        default=[0, 45, 90, 135, 180, 225, 270, 315],
+                        help='Angles to test')
+    parser.add_argument('--detailed', action='store_true',
+                        help='Print detailed per-sample results')
+    args = parser.parse_args()
+    
+    print("=" * 60)
+    print("RotNet Model Validation")
     print("=" * 60)
     
-    # 检查模型文件
-    model_path = 'models/rotnet_custom_resnet50.keras'
-    if not os.path.exists(model_path):
-        print(f"错误: 模型文件不存在: {model_path}")
-        return
+    # Check model
+    if not os.path.exists(args.model):
+        print(f"Error: Model not found: {args.model}")
+        return 1
     
-    # 检查图像目录
-    images_dir = 'data/custom_images'
-    if not os.path.exists(images_dir):
-        print(f"错误: 图像目录不存在: {images_dir}")
-        return
+    # Check images directory
+    if not os.path.exists(args.images):
+        print(f"Error: Images directory not found: {args.images}")
+        return 1
     
-    # 获取所有图像文件
-    image_files = glob(os.path.join(images_dir, '*.JPG'))
-    if len(image_files) == 0:
-        print(f"错误: 在 {images_dir} 中没有找到JPG文件")
-        return
+    # Find images
+    extensions = ['*.jpg', '*.jpeg', '*.png', '*.JPG', '*.JPEG', '*.PNG']
+    image_files = []
+    for ext in extensions:
+        image_files.extend(glob(os.path.join(args.images, ext)))
     
-    print(f"找到 {len(image_files)} 张图像")
+    if not image_files:
+        print(f"Error: No images found in {args.images}")
+        return 1
     
-    # 随机选择10张图像
-    random.seed(42)  # 设置随机种子以确保可重复性
-    selected_images = random.sample(image_files, min(10, len(image_files)))
+    print(f"\nFound {len(image_files)} images")
     
-    print(f"随机选择了 {len(selected_images)} 张图像进行测试")
-    print("选择的图像:")
-    for i, img_path in enumerate(selected_images, 1):
-        print(f"  {i}. {os.path.basename(img_path)}")
-    print()
+    # Sample images
+    random.seed(42)
+    selected = random.sample(image_files, min(args.num_samples, len(image_files)))
+    print(f"Selected {len(selected)} images for testing")
     
-    # 加载模型
-    print("加载模型...")
-    try:
-        model = load_model(model_path, custom_objects={
-            'angle_loss': angle_loss,
-            'angle_error': angle_error,
-            'normalize_lambda': normalize_lambda
-        })
-        print("模型加载成功!")
-        print(f"模型输入形状: {model.input_shape}")
-        print(f"模型输出形状: {model.output_shape}")
-        print()
-    except Exception as e:
-        print(f"模型加载失败: {e}")
-        return
+    # Load model
+    print("\nLoading model...")
+    model = load_rotnet_model(args.model)
     
-    # 创建测试数据（包含已知旋转角度的图像）
-    print("创建测试数据...")
-    test_data = create_rotated_test_images(selected_images)
-    print(f"创建了 {len(test_data)} 个测试样本")
-    print()
+    # Get preprocessing function
+    preprocess_func = get_preprocess_func(args.backbone)
     
-    # 评估模型性能
-    results = evaluate_model_performance(model, test_data)
+    # Create test data
+    print(f"\nCreating test data with angles: {args.angles}")
+    test_data = create_test_data(selected, args.angles)
+    print(f"Total test samples: {len(test_data)}")
     
-    # 创建可视化
+    # Evaluate
+    results = evaluate_model(model, test_data, preprocess_func)
+    
+    # Detailed results
+    if args.detailed:
+        print_detailed_results(test_data, results)
+    
+    # Visualize
     create_visualization(results)
     
+    # Save results
+    save_results(results)
+    
+    print("\n" + "=" * 60)
+    print("Validation Complete!")
     print("=" * 60)
-    print("验证完成!")
     
-    # 保存结果到文件
-    results_file = 'model_validation_summary.txt'
-    with open(results_file, 'w', encoding='utf-8') as f:
-        f.write("RotNet模型验证结果\n")
-        f.write("=" * 60 + "\n\n")
-        f.write(f"测试时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"模型文件: {model_path}\n")
-        f.write(f"测试样本数: {len(test_data)}\n")
-        f.write(f"选择的原始图像: {len(selected_images)}\n\n")
-        
-        f.write("性能指标:\n")
-        f.write(f"  平均角度误差: {results['mean_error']:.2f}°\n")
-        f.write(f"  标准差: {results['std_error']:.2f}°\n")
-        f.write(f"  中位数误差: {results['median_error']:.2f}°\n")
-        f.write(f"  最大误差: {results['max_error']:.2f}°\n")
-        f.write(f"  最小误差: {results['min_error']:.2f}°\n")
-        f.write(f"  预测时间: {results['prediction_time']:.4f}秒\n")
-        f.write(f"  平均预测时间: {results['prediction_time']/len(test_data)*1000:.2f}毫秒/图像\n\n")
-        
-        f.write("准确率:\n")
-        for tolerance, accuracy in results['accuracies'].items():
-            f.write(f"  ±{tolerance}°内: {accuracy:.1f}%\n")
-    
-    print(f"详细结果已保存到: {results_file}")
+    return 0
+
 
 if __name__ == "__main__":
-    main() 
+    sys.exit(main())

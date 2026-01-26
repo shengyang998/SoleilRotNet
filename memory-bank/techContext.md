@@ -1,60 +1,123 @@
 # Technical Context
 
 ## Technology Stack
-- **Framework**: TensorFlow 2.16.2, Keras 3.7.0
-- **Base Model**: ResNet50 (ImageNet pretrained)
-- **Conversion**: coremltools 9.0
+- **Framework**: TensorFlow 2.16+, Keras 3.x
+- **Backbone Options**: EfficientNetB0 (default, ~5MB), MobileNetV3, ResNet50
+- **Conversion**: coremltools 9.0+
 - **Package Manager**: uv (Python environment)
 
-## Model Architecture (rotnet_custom_resnet50_regression.keras)
+## Model Architecture (v2.0)
+
 ```
-ResNet50 base (conv5_block3_out)
-├── Conv2D(512, 3x3) → BatchNorm → LeakyReLU
-├── MaxPooling2D(2x2)
-├── Conv2D(512, 1x1, sigmoid) → Multiply (SE attention)
-├── GlobalAveragePooling2D
-├── Dense(1024) → LeakyReLU → BatchNorm → Dropout
-├── Dense(512) → LeakyReLU → BatchNorm → Dropout
-├── Dense(256) → LeakyReLU → BatchNorm → Dropout
-└── Dense(1, tanh) → angle_output
+Input (224, 224, 3)
+      ↓
+EfficientNetB0 backbone (ImageNet pretrained)
+      ↓
+Coordinate Attention (position-sensitive)
+      ↓
+GlobalAveragePooling2D
+      ↓
+Dense(512, relu) → BatchNorm → Dropout(0.4)
+      ↓
+Dense(256, relu) → BatchNorm → Dropout(0.3)
+      ↓
+Dense(2, linear) → L2Normalize
+      ↓
+Output: (sin θ, cos θ) unit vector
 ```
 
 ## Output Format
-- **Activation**: tanh (range -1 to 1)
-- **Conversion**: `angle = (tanh_output + 1) * 180` → 0-360 degrees
 
-## Critical Technical Issues
+### Training Output
+- **Format**: (sin θ, cos θ) unit vector
+- **Range**: Each component in [-1, 1], ||output|| = 1
 
-### Mixed Precision Problem
-The model was trained with mixed precision (fp16 compute, fp32 weights). This causes coremltools to fail with:
+### Angle Conversion
+```python
+# Convert to degrees [-180, 180]
+angle_rad = np.arctan2(sin_val, cos_val)
+angle_deg = np.degrees(angle_rad)
+
+# Convert to [0, 360)
+if angle_deg < 0:
+    angle_deg += 360
 ```
-ValueError: alpha has dtype fp32 whereas x has dtype fp16
+
+### Swift (iOS)
+```swift
+let sinVal = output[0].doubleValue
+let cosVal = output[1].doubleValue
+var angle = atan2(sinVal, cosVal) * 180.0 / .pi
+if angle < 0 { angle += 360 }
 ```
 
-### LeakyReLU Incompatibility
-LeakyReLU in TensorFlow 2.16 has dtype mismatch issues with coremltools 9.0.
+## Loss Function
 
-### Solution
-Rebuild model with:
-1. Pure float32 (no mixed precision)
-2. ReLU instead of LeakyReLU
-3. Exact same layer names for weight transfer
+**Cosine Similarity Loss**:
+```python
+loss = 1 - cos_similarity(y_true, y_pred)
+```
+
+Benefits:
+- Loss = 0 when angles match perfectly
+- Loss = 1 when 90° error
+- Loss = 2 when 180° error (opposite direction)
+- Naturally handles angle periodicity
+
+## Key Design Decisions
+
+### Why Sin/Cos Output?
+1. **Periodicity**: 0° and 360° have the same representation
+2. **Continuity**: No discontinuity at boundaries
+3. **Geometric meaning**: Cosine similarity directly measures angular distance
+
+### Why EfficientNetB0?
+1. **Lightweight**: ~5MB vs 100MB+ for ResNet50
+2. **Efficient**: Designed for mobile deployment
+3. **Accurate**: Sufficient for rotation prediction task
+4. **Fast**: Lower inference latency on iOS
+
+### Why Coordinate Attention?
+1. **Position-aware**: Preserves spatial information
+2. **Better than SE**: Captures both horizontal and vertical position
+3. **Rotation-sensitive**: Helps distinguish orientation
 
 ## Development Setup
+
 ```bash
 # Create environment
 uv venv
 source .venv/bin/activate
 
 # Install dependencies
-uv pip install -r requirements.txt coremltools
+uv pip install -r requirements.txt
 
-# Convert model
-python convert_to_coreml.py
+# Train model
+python train/train_custom.py
+
+# Validate model
+python validate_model.py --model models/rotnet_custom.keras
+
+# Convert to CoreML
+python convert_to_coreml.py --model models/rotnet_custom.keras
+```
+
+## File Structure
+
+```
+RotNet/
+├── train/
+│   └── train_custom.py      # Main training script
+├── utils.py                  # Data generator, utilities
+├── validate_model.py         # Model validation
+├── convert_to_coreml.py      # CoreML conversion
+├── models/                   # Saved models
+├── data/custom_images/       # Training data
+└── memory-bank/              # Documentation
 ```
 
 ## Git LFS
-Repository uses Git LFS for large model files (*.keras). Install with:
+Repository uses Git LFS for large model files (*.keras):
 ```bash
 brew install git-lfs
 git lfs install
