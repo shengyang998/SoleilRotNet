@@ -28,6 +28,13 @@ Images are often incorrectly rotated due to:
 - macOS 12+ (same as iOS)
 - Future: iOS 13+ (Neural Network format for wider compatibility)
 
+## iOS App: RotationCorrection
+SwiftUI-based demo app located at `app/RotationCorrection/`:
+- Select image from camera or photo library
+- Automatically detect rotation angle
+- Display corrected image
+- Allow manual adjustment if needed
+
 ## Model Output Interpretation
 | Output Range | Meaning |
 |--------------|---------|

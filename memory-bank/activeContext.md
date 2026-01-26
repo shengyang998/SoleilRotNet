@@ -1,32 +1,58 @@
 # Active Context
 
 ## Current State
-CoreML conversion completed and pushed to GitHub. Memory bank initialized.
+iOS app runs successfully but rotation detection accuracy is poor. Need to optimize model architecture and training.
 
-## Recent Changes (2026-01-25)
-1. **Created convert_to_coreml.py**: Complete conversion pipeline handling mixed precision + LeakyReLU issues
-2. **Generated rotnet_custom_resnet50.mlpackage**: 131.3 MB CoreML model for iOS 15+
-3. **Created RotNetSwiftExample.swift**: iOS integration example with tanh→degrees conversion
-4. **Initialized memory-bank/**: Project documentation (6 core files)
-5. **Added .cursor/rules/**: CoreML conversion patterns for future reference
-6. **Committed and pushed**: `6f0860f Add CoreML conversion with mixed precision fix`
-7. **Installed git-lfs**: Required for pushing large model files
+## Recent Changes (2026-01-26)
+1. **iOS App Complete and Running**:
+   - Clean Architecture implementation working
+   - Photo gallery browsing functional
+   - CoreML model integrated and running
+   - Save to gallery working
+   - **Issue**: Rotation predictions are inaccurate
 
-## Key Decisions Made
-1. **Replace LeakyReLU with ReLU**: Required for coremltools 9.0 compatibility with TF 2.16
-2. **Use float32 precision**: Mixed precision (fp16) causes dtype mismatches in LeakyReLU
-3. **Rebuild model architecture**: Exact layer names for weight transfer, ReLU instead of LeakyReLU
-4. **Use tanh output**: Model outputs tanh (-1 to 1), convert with `(x+1)*180` for 0-360°
-5. **Use uv for Python env**: Faster package management than pip
+2. **Bug Fixes**:
+   - Added missing `import Photos` to FetchPhotosUseCase.swift
+   - Added `import Combine` to ViewModels
+   - Fixed async model prediction call
 
-## Files in Repository
-- `convert_to_coreml.py` - Working CoreML conversion script
-- `RotNetSwiftExample.swift` - Swift/iOS integration example
-- `memory-bank/` - Project documentation
-- `.cursor/rules/` - Cursor AI rules including coreml-conversion.mdc
+## App Features Working
+- Photo gallery grid with thumbnails
+- Rotation detection using CoreML model (runs but inaccurate)
+- Before/after image comparison (hold to compare)
+- Manual rotation adjustment slider
+- Quick 90° rotation buttons
+- Auto-correction with wand button
+- Save corrected image to photo library
 
-## Next Steps
-- Test CoreML model with real rotated images (not random noise)
-- Integrate into iOS app and benchmark inference speed
-- Consider iOS 13 compatibility (neuralnetwork format) if needed
-- Consider retraining with ReLU if accuracy difference is significant
+## Key Issue: Model Accuracy
+The current RotNet model (ResNet50-based) does not produce accurate rotation predictions on real-world photos. Possible causes:
+1. **Training data mismatch**: Model trained on specific dataset, not generalized
+2. **Preprocessing differences**: iOS image preprocessing may differ from training
+3. **Model architecture**: May need different backbone or training approach
+4. **Data augmentation**: Training may lack sufficient variety
+
+## Next Focus: Model Optimization
+1. Review training data and augmentation
+2. Experiment with different architectures
+3. Add more diverse training images
+4. Validate preprocessing consistency between training and inference
+5. Consider fine-tuning on real-world photo datasets
+
+## App Folder Structure
+```
+RotationCorrection/
+├── App/DependencyContainer.swift
+├── Domain/
+│   ├── Entities/ (Photo, RotationResult, RotationError)
+│   ├── Repositories/ (PhotoRepositoryProtocol, RotationRepositoryProtocol)
+│   └── UseCases/ (FetchPhotos, PredictRotation, ApplyCorrection, SavePhoto)
+├── Data/
+│   ├── DataSources/ (PhotoKitDataSource, CoreMLDataSource)
+│   └── Repositories/ (PhotoRepositoryImpl, RotationRepositoryImpl)
+├── Presentation/
+│   ├── Views/ (MainView, GalleryView, EditorView)
+│   ├── ViewModels/ (GalleryViewModel, EditorViewModel)
+│   └── Components/ (ImageGridItem, LoadingOverlay)
+└── Extensions/ (UIImage+PixelBuffer, UIImage+Rotation)
+```
